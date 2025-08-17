@@ -16,6 +16,7 @@ export default function PDFAnalyzerPage() {
   const [error, setError] = useState<string|null>(null);
   const [fileName, setFileName] = useState<string>('');
   const [isDragOver, setIsDragOver] = useState(false);
+  const [useGroq, setUseGroq] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const setChosenFile = (file: File | undefined | null) => {
@@ -31,17 +32,40 @@ export default function PDFAnalyzerPage() {
   };
 
   const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0] ?? null;
-    setChosenFile(file);
+    const files = event.target.files;
+    if (!files || files.length === 0) {
+      setChosenFile(null);
+      return;
+    }
+    // For Groq, user may select up to 5 images directly
+    if (useGroq && files.length > 1) {
+      setFileName(`${Math.min(files.length, 5)} file(s) selected`);
+      // Do not modify the input's FileList here; we keep the selection as-is
+      return;
+    }
+    // Default single-file behavior
+    setChosenFile(files[0]);
   };
 
   const handleDrop = async (event: React.DragEvent<HTMLLabelElement>) => {
     event.preventDefault();
     event.stopPropagation();
     setIsDragOver(false);
-    const file = event.dataTransfer.files?.[0];
-    if (file && file.type === 'application/pdf') {
-      setChosenFile(file);
+    const droppedFiles = event.dataTransfer.files;
+    if (!droppedFiles || droppedFiles.length === 0) return;
+
+    if (useGroq) {
+      // Accept up to 5 images
+      const images = Array.from(droppedFiles).filter((f) => f.type.startsWith('image/'));
+      if (images.length === 0) return;
+      const limited = images.slice(0, 5);
+      const dt = new DataTransfer();
+      limited.forEach((f) => dt.items.add(f));
+      if (fileInputRef.current) fileInputRef.current.files = dt.files;
+      setFileName(`${limited.length} file(s) selected`);
+    } else {
+      const pdfFile = Array.from(droppedFiles).find((f) => f.type === 'application/pdf');
+      if (pdfFile) setChosenFile(pdfFile);
     }
   };
 
@@ -57,50 +81,115 @@ export default function PDFAnalyzerPage() {
     setIsDragOver(false);
   };
 
+  // Convert PDF to images using PDF.js (client-side)
+  const convertPdfToImages = async (file: File): Promise<File[]> => {
+    // Dynamic import to avoid SSR issues
+    const pdfjsLib = await import('pdfjs-dist');
+    
+    // Configure PDF.js worker to same-origin ESM file served from /public
+    pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.mjs';
+    
+    const arrayBuffer = await file.arrayBuffer();
+    const pdf = await pdfjsLib.getDocument(arrayBuffer).promise;
+    const maxPages = Math.min(5, pdf.numPages);
+    const imageFiles: File[] = [];
+
+    for (let pageNum = 1; pageNum <= maxPages; pageNum++) {
+      const page = await pdf.getPage(pageNum);
+      // Optimize render size for speed: cap longest side to 1600px and use JPEG
+      const baseViewport = page.getViewport({ scale: 1 });
+      const maxDimension = 1600;
+      const computedScale = Math.min(1.5, maxDimension / Math.max(baseViewport.width, baseViewport.height));
+      const viewport = page.getViewport({ scale: computedScale });
+
+      const canvas = document.createElement('canvas');
+      const context = canvas.getContext('2d')!;
+      canvas.height = viewport.height;
+      canvas.width = viewport.width;
+
+      await page.render({
+        canvasContext: context,
+        viewport: viewport,
+        canvas: canvas,
+      }).promise;
+
+      // Convert canvas to JPEG blob (smaller, faster upload)
+      const blob = await new Promise<Blob>((resolve) => {
+        canvas.toBlob((b) => resolve(b!), 'image/jpeg', 0.8);
+      });
+
+      const imageFile = new File([blob], `${file.name.replace(/\.pdf$/i, '')}_page_${pageNum}.jpg`, {
+        type: 'image/jpeg',
+      });
+      imageFiles.push(imageFile);
+    }
+
+    return imageFiles;
+  };
+
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setJson(null); setError(null); setLoading(true);
 
-    // const form = event.currentTarget; // Removed unused variable
-    const originalFile = fileInputRef.current?.files?.[0] || null;
+    const fileList = fileInputRef.current?.files || null;
+    const originalFile = fileList?.[0] || null;
     const formData = new FormData();
     try {
       if (!originalFile) {
         throw new Error('Please select a PDF file');
       }
 
-      // Client-side truncate to first 5 pages to save bandwidth and server memory
-      let fileToSend: File = originalFile;
-      try {
-        const bytes = new Uint8Array(await originalFile.arrayBuffer());
-        const originalPdf = await PDFDocument.load(bytes);
-        const pageCount = originalPdf.getPageCount();
-        if (pageCount > 5) {
-          const newPdf = await PDFDocument.create();
-          const indices = [0,1,2,3,4];
-          const copy = await newPdf.copyPages(originalPdf, indices.filter(i => i < pageCount));
-          copy.forEach(p => newPdf.addPage(p));
-          const out = await newPdf.save();
-          const outBlob = new Blob([new Uint8Array(out)], { type: 'application/pdf' });
-          fileToSend = new File([outBlob], originalFile.name.replace(/\.pdf$/i, '') + '.first5.pdf', {
-            type: 'application/pdf',
-          });
+      const endpoint = useGroq ? '/api/analyze-groq' : '/api/analyze';
+
+      if (useGroq) {
+        // For Groq: either use selected images (up to 5) or convert PDF to images
+        const selectedFiles = fileList ? Array.from(fileList) : [];
+        const selectedImages = selectedFiles.filter(f => f.type.startsWith('image/'));
+        if (selectedImages.length > 0) {
+          const limited = selectedImages.slice(0, 5);
+          limited.forEach((imageFile) => formData.append('file', imageFile));
+        } else {
+          console.log('Converting PDF to images for Groq...');
+          const imageFiles = await convertPdfToImages(originalFile);
+          console.log(`Converted PDF to ${imageFiles.length} images`);
+          imageFiles.forEach((imageFile) => formData.append('file', imageFile));
         }
-      } catch (clientPdfErr) {
-        // If client truncation fails for any reason, fall back to original file
-        console.warn('Client-side truncation failed, sending original file:', clientPdfErr);
+      } else {
+        // For Gemini: Truncate PDF client-side (existing logic)
+        let fileToSend: File = originalFile;
+        try {
+          const bytes = new Uint8Array(await originalFile.arrayBuffer());
+          const originalPdf = await PDFDocument.load(bytes);
+          const pageCount = originalPdf.getPageCount();
+          if (pageCount > 5) {
+            const newPdf = await PDFDocument.create();
+            const indices = [0,1,2,3,4];
+            const copy = await newPdf.copyPages(originalPdf, indices.filter(i => i < pageCount));
+            copy.forEach(p => newPdf.addPage(p));
+            const out = await newPdf.save();
+            const outBlob = new Blob([new Uint8Array(out)], { type: 'application/pdf' });
+            fileToSend = new File([outBlob], originalFile.name.replace(/\.pdf$/i, '') + '.first5.pdf', {
+              type: 'application/pdf',
+            });
+          }
+        } catch (clientPdfErr) {
+          // If client truncation fails for any reason, fall back to original file
+          console.warn('Client-side truncation failed, sending original file:', clientPdfErr);
+        }
+        
+        formData.append('file', fileToSend);
       }
 
-      // Populate form data (append file only; other fields can be added if needed later)
-      formData.append('file', fileToSend);
-
-      const res = await fetch('/api/analyze', {
+      const res = await fetch(endpoint, {
         method: 'POST',
         body: formData,
       });
       const result: { data?: AnalysisResponse; error?: string } = await res.json();
       if (result.error) throw new Error(result.error);
       setJson(result.data ?? null);
+      if (result.data === null) {
+        setError('This does not appear to be an ACORD 25 certificate.');
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error';
       setError(message);
@@ -125,11 +214,51 @@ export default function PDFAnalyzerPage() {
           <div className="text-center mb-8">
             <h1 className="text-3xl md:text-4xl font-extrabold tracking-tight bg-clip-text text-transparent bg-gradient-to-r from-sky-400 to-indigo-400">ACORD 25 Certificate Analyzer</h1>
             <p className="mt-2 text-slate-300">Upload a PDF; we&apos;ll validate it&apos;s ACORD 25 and extract structured data.</p>
+            
+            {/* AI Provider Toggle */}
+            <div className="mt-6 flex items-center justify-center gap-4">
+              <Label className="text-sm font-medium text-slate-200">AI Provider:</Label>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => setUseGroq(false)}
+                  className={[
+                    'px-4 py-2 rounded-lg text-sm font-medium transition',
+                    !useGroq 
+                      ? 'bg-blue-600 text-white' 
+                      : 'bg-slate-700 text-slate-300 hover:bg-slate-600'
+                  ].join(' ')}
+                >
+                  Gemini (PDF)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUseGroq(true)}
+                  className={[
+                    'px-4 py-2 rounded-lg text-sm font-medium transition',
+                    useGroq 
+                      ? 'bg-green-600 text-white' 
+                      : 'bg-slate-700 text-slate-300 hover:bg-slate-600'
+                  ].join(' ')}
+                >
+                  Groq (Images)
+                </button>
+              </div>
+            </div>
+            
+            <p className="mt-2 text-xs text-slate-400">
+              {useGroq 
+                ? 'Groq: PDF converted to images in your browser for vision model processing'
+                : 'Gemini: PDF sent directly to AI model (faster for simple documents)'
+              }
+            </p>
           </div>
 
           <form onSubmit={handleSubmit} encType="multipart/form-data" className="space-y-6">
             <div className="space-y-2">
-              <Label htmlFor="file" className="text-sm font-medium text-slate-200">Upload ACORD 25 Certificate of Insurance (PDF)</Label>
+                <Label htmlFor="file" className="text-sm font-medium text-slate-200">
+                  {useGroq ? 'Upload up to 5 images (PNG/JPEG) or drop a PDF' : 'Upload ACORD 25 Certificate of Insurance (PDF)'}
+                </Label>
               <label
                 onDragOver={handleDragOver}
                 onDragLeave={handleDragLeave}
@@ -150,7 +279,8 @@ export default function PDFAnalyzerPage() {
                   id="file"
                   name="file"
                   type="file"
-                  accept="application/pdf"
+                  accept={useGroq ? 'image/png,image/jpeg,application/pdf' : 'application/pdf'}
+                  multiple={useGroq}
                   required
                   onChange={handleFileChange}
                   className="hidden"
